@@ -6,7 +6,9 @@ import {
   hermesCliArgs,
   getEnhancedPath,
 } from "./installer";
-import { isRemoteMode } from "./hermes";
+import { isRemoteOnlyMode } from "./hermes";
+import { getConnectionConfig } from "./config";
+import { sshExec, shellQuote } from "./ssh-remote";
 
 export interface KanbanTask {
   id: string;
@@ -95,10 +97,51 @@ interface RunOpts {
   timeoutMs?: number;
 }
 
+async function runKanbanSsh(
+  args: string[],
+  opts: RunOpts,
+): Promise<KanbanResult<unknown>> {
+  const profileArg =
+    opts.profile && opts.profile !== "default"
+      ? `-p ${shellQuote(opts.profile)} `
+      : "";
+  const quoted = args.map((a) => shellQuote(a)).join(" ");
+  const cmd = `hermes ${profileArg}kanban ${quoted} 2>&1`;
+  try {
+    const stdout = await sshExec(
+      getConnectionConfig().ssh,
+      cmd,
+      undefined,
+      opts.timeoutMs ?? KANBAN_TIMEOUT_MS,
+    );
+    if (opts.parseJson) {
+      try {
+        return { success: true, data: JSON.parse(stdout), stdout };
+      } catch (parseErr) {
+        return {
+          success: false,
+          error: `Failed to parse JSON from 'hermes kanban' (ssh): ${(parseErr as Error).message}`,
+          stdout,
+        };
+      }
+    }
+    return { success: true, stdout };
+  } catch (err) {
+    return {
+      success: false,
+      error: (err as Error).message || "SSH kanban command failed",
+    };
+  }
+}
+
 function runKanban(
   args: string[],
   opts: RunOpts = {},
 ): Promise<KanbanResult<unknown>> {
+  if (getConnectionConfig().mode === "ssh") {
+    return runKanbanSsh(args, opts);
+  }
+
   const cliArgs = hermesCliArgs();
   if (opts.profile && opts.profile !== "default") {
     cliArgs.push("-p", opts.profile);
@@ -152,7 +195,7 @@ export async function listBoards(
   includeArchived = false,
   profile?: string,
 ): Promise<KanbanResult<KanbanBoard[]>> {
-  if (isRemoteMode()) return unsupportedInRemote();
+  if (isRemoteOnlyMode()) return unsupportedInRemote();
   const args = ["boards", "list", "--json"];
   if (includeArchived) args.push("--all");
   const res = await runKanban(args, { profile, parseJson: true });
@@ -163,7 +206,7 @@ export async function listBoards(
 export async function currentBoard(
   profile?: string,
 ): Promise<KanbanResult<string>> {
-  if (isRemoteMode()) return unsupportedInRemote();
+  if (isRemoteOnlyMode()) return unsupportedInRemote();
   const res = await runKanban(["boards", "show"], { profile });
   if (!res.success) return { success: false, error: res.error };
   const slug = (res.stdout || "").trim();
@@ -174,7 +217,7 @@ export async function switchBoard(
   slug: string,
   profile?: string,
 ): Promise<KanbanResult<void>> {
-  if (isRemoteMode()) return unsupportedInRemote();
+  if (isRemoteOnlyMode()) return unsupportedInRemote();
   if (!slug) return { success: false, error: "Missing board slug" };
   const res = await runKanban(["boards", "switch", slug], { profile });
   return { success: res.success, error: res.error };
@@ -186,7 +229,7 @@ export async function createBoard(
   switchAfter = false,
   profile?: string,
 ): Promise<KanbanResult<void>> {
-  if (isRemoteMode()) return unsupportedInRemote();
+  if (isRemoteOnlyMode()) return unsupportedInRemote();
   if (!slug) return { success: false, error: "Missing board slug" };
   const args = ["boards", "create", slug];
   if (name) args.push("--name", name);
@@ -200,7 +243,7 @@ export async function removeBoard(
   hardDelete = false,
   profile?: string,
 ): Promise<KanbanResult<void>> {
-  if (isRemoteMode()) return unsupportedInRemote();
+  if (isRemoteOnlyMode()) return unsupportedInRemote();
   if (!slug) return { success: false, error: "Missing board slug" };
   const args = ["boards", "rm", slug];
   if (hardDelete) args.push("--delete");
@@ -217,7 +260,7 @@ export async function listTasks(
     profile?: string;
   } = {},
 ): Promise<KanbanResult<KanbanTask[]>> {
-  if (isRemoteMode()) return unsupportedInRemote();
+  if (isRemoteOnlyMode()) return unsupportedInRemote();
   const args = ["list", "--json"];
   if (opts.status) args.push("--status", opts.status);
   if (opts.assignee) args.push("--assignee", opts.assignee);
@@ -232,7 +275,7 @@ export async function getTask(
   taskId: string,
   profile?: string,
 ): Promise<KanbanResult<KanbanTaskDetail>> {
-  if (isRemoteMode()) return unsupportedInRemote();
+  if (isRemoteOnlyMode()) return unsupportedInRemote();
   if (!taskId) return { success: false, error: "Missing task ID" };
   const res = await runKanban(["show", taskId, "--json"], {
     profile,
@@ -258,7 +301,7 @@ export async function createTask(
   input: CreateTaskInput,
   profile?: string,
 ): Promise<KanbanResult<{ id: string }>> {
-  if (isRemoteMode()) return unsupportedInRemote();
+  if (isRemoteOnlyMode()) return unsupportedInRemote();
   if (!input.title?.trim()) {
     return { success: false, error: "Title is required" };
   }
@@ -288,7 +331,7 @@ export async function assignTask(
   assignee: string | null,
   profile?: string,
 ): Promise<KanbanResult<void>> {
-  if (isRemoteMode()) return unsupportedInRemote();
+  if (isRemoteOnlyMode()) return unsupportedInRemote();
   const res = await runKanban(["assign", taskId, assignee || "none"], {
     profile,
   });
@@ -300,7 +343,7 @@ export async function completeTask(
   result?: string,
   profile?: string,
 ): Promise<KanbanResult<void>> {
-  if (isRemoteMode()) return unsupportedInRemote();
+  if (isRemoteOnlyMode()) return unsupportedInRemote();
   const args = ["complete", taskId];
   if (result) args.push("--result", result);
   const res = await runKanban(args, { profile });
@@ -312,7 +355,7 @@ export async function blockTask(
   reason?: string,
   profile?: string,
 ): Promise<KanbanResult<void>> {
-  if (isRemoteMode()) return unsupportedInRemote();
+  if (isRemoteOnlyMode()) return unsupportedInRemote();
   const args = ["block", taskId];
   if (reason) args.push(reason);
   const res = await runKanban(args, { profile });
@@ -323,7 +366,7 @@ export async function unblockTask(
   taskId: string,
   profile?: string,
 ): Promise<KanbanResult<void>> {
-  if (isRemoteMode()) return unsupportedInRemote();
+  if (isRemoteOnlyMode()) return unsupportedInRemote();
   const res = await runKanban(["unblock", taskId], { profile });
   return { success: res.success, error: res.error };
 }
@@ -332,7 +375,7 @@ export async function archiveTask(
   taskId: string,
   profile?: string,
 ): Promise<KanbanResult<void>> {
-  if (isRemoteMode()) return unsupportedInRemote();
+  if (isRemoteOnlyMode()) return unsupportedInRemote();
   const res = await runKanban(["archive", taskId], { profile });
   return { success: res.success, error: res.error };
 }
@@ -341,7 +384,7 @@ export async function specifyTask(
   taskId: string,
   profile?: string,
 ): Promise<KanbanResult<void>> {
-  if (isRemoteMode()) return unsupportedInRemote();
+  if (isRemoteOnlyMode()) return unsupportedInRemote();
   const res = await runKanban(["specify", taskId], { profile });
   return { success: res.success, error: res.error };
 }
@@ -351,7 +394,7 @@ export async function reclaimTask(
   reason?: string,
   profile?: string,
 ): Promise<KanbanResult<void>> {
-  if (isRemoteMode()) return unsupportedInRemote();
+  if (isRemoteOnlyMode()) return unsupportedInRemote();
   const args = ["reclaim", taskId];
   if (reason) args.push("--reason", reason);
   const res = await runKanban(args, { profile });
@@ -363,7 +406,7 @@ export async function commentTask(
   body: string,
   profile?: string,
 ): Promise<KanbanResult<void>> {
-  if (isRemoteMode()) return unsupportedInRemote();
+  if (isRemoteOnlyMode()) return unsupportedInRemote();
   if (!body.trim()) return { success: false, error: "Empty comment" };
   const res = await runKanban(["comment", taskId, body], { profile });
   return { success: res.success, error: res.error };
@@ -373,7 +416,7 @@ export async function dispatchOnce(
   dryRun = false,
   profile?: string,
 ): Promise<KanbanResult<unknown>> {
-  if (isRemoteMode()) return unsupportedInRemote();
+  if (isRemoteOnlyMode()) return unsupportedInRemote();
   const args = ["dispatch", "--json"];
   if (dryRun) args.push("--dry-run");
   const res = await runKanban(args, { profile, parseJson: true });
